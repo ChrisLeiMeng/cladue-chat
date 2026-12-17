@@ -1,6 +1,6 @@
 // 離線殼層快取：先抓網路（拿到最新版），失敗才用快取
-const CACHE = 'cladue-v1.2.0';
-const SHELL = ['./', 'index.html', 'app.js', 'lib/mqtt.min.js', 'lib/qrcode.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'badge-96.png'];
+const CACHE = 'cladue-v1.3.0';
+const SHELL = ['./', 'index.html', 'app.js', 'lib/mqtt.min.js', 'lib/qrcode.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'badge-96.png', 'stickers/tab.png'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
@@ -12,7 +12,8 @@ self.addEventListener('fetch', e => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET' || url.origin !== location.origin) return;
   e.respondWith(
-    fetch(e.request).then(r => {
+    // no-cache：每次跟伺服器確認（沒變只回 304），避免瀏覽器 HTTP 快取拿到舊版
+    fetch(e.request, url.pathname.includes('/stickers/') ? {} : { cache: 'no-cache' }).then(r => {
       if (r.ok) { const copy = r.clone(); caches.open(CACHE).then(c => c.put(e.request, copy)); }
       return r;
     }).catch(() => caches.match(e.request, { ignoreSearch: true }).then(r => r || caches.match('index.html')))
@@ -111,7 +112,9 @@ async function handlePush(d) {
       rec = { id: m.id, kind: 'inv', from: conv.code, name: conv.name, ts, roomId: m.roomId, pass: m.pass, title: String(m.title || m.roomId).slice(0, 60), text: '' };
     if (!rec) return null;
     rec.conv = conv.id;
-    const body = rec.kind === 'inv' ? `邀請你加入聊天室「${rec.title}」` : (isRoom ? rec.name + '：' : '') + rec.text;
+    if (typeof m.stk === 'string' && /^\d{2}$/.test(m.stk)) rec.stk = m.stk;
+    if (m.re && typeof m.re.id === 'string') rec.re = { id: m.re.id.slice(0, 40), n: String(m.re.n || '').slice(0, 40), t: String(m.re.t || '').slice(0, 100) };
+    const body = rec.kind === 'inv' ? `邀請你加入聊天室「${rec.title}」` : (isRoom ? rec.name + '：' : '') + (rec.stk ? '傳送了貼圖' : rec.text);
     if (await get('msgs', rec.id)) return { ...out, body, ts, dup: true };  // App 在背景時已經收到過
     // 存進聊天紀錄並累加未讀（跟 App 的 addMsg 相同格式）
     const t = db.transaction(['msgs', 'convs'], 'readwrite');
@@ -121,6 +124,7 @@ async function handlePush(d) {
       const c = e.target.result;
       if (!c) return;
       if (!c.lastTs || ts >= c.lastTs) { c.lastTs = ts; c.last = rec.kind === 'inv' ? `［聊天室邀請］${rec.title}` : body; }
+      if (ts > (c.maxTs || 0)) c.maxTs = ts;
       c.unread = (c.unread || 0) + 1;
       out.unread = c.unread;
       cs.put(c);
@@ -134,7 +138,8 @@ async function onPush(d) {
   const show = (title, opts) => self.registration.showNotification(title, { icon: 'icon-192.png', badge: 'badge-96.png', ...opts });
   const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
   if (wins.some(c => c.visibilityState === 'visible')) {
-    // App 正開著：訊息會從即時連線進來，不用重複通知
+    // App 正開著：交給頁面處理（即時連線剛好斷掉時也能馬上顯示），不用跳通知
+    for (const c of wins) c.postMessage({ type: 'push', d });
     if (!STRICT) return;
     await show('Cladue 聊天', { tag: 'cladue-fg', silent: true });
     (await self.registration.getNotifications({ tag: 'cladue-fg' })).forEach(n => n.close());

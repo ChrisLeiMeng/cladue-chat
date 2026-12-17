@@ -4,9 +4,13 @@
  */
 'use strict';
 (() => {
-const APP_VER = '1.2.0';
+const APP_VER = '1.3.0';
 const NS = 'cladue/v1';
-const DEFAULT_BROKERS = ['wss://broker.emqx.io:8084/mqtt', 'wss://test.mosquitto.org:8081/mqtt'];
+const OLD_BROKERS = ['wss://broker.emqx.io:8084/mqtt', 'wss://test.mosquitto.org:8081/mqtt'];
+const DEFAULT_BROKERS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt', 'wss://test.mosquitto.org:8081/mqtt'];
+const STICKERS = Array.from({ length: 16 }, (_, i) => String(i + 1).padStart(2, '0'));
+const RECALL_MS = 24 * 3600e3; // 24 小時內可收回
+const PROBE_MS = 60e3;         // 定期檢查連線是否真的活著
 const RESEND_MS = 30e3;        // 未確認的好友邀請 / 私訊 / 聊天室邀請重送間隔
 const PING_MS = 45e3;          // 聊天室在線心跳
 const ONLINE_TTL = 120e3;      // 超過此時間沒心跳視為離線
@@ -85,9 +89,12 @@ const S = {
   msgIds: new Set(),
   roomKeys: new Map(), pairKeys: new Map(),
   online: new Map(),         // convId -> Map(code -> {name, t})
-  answered: new Set(),       // 已有人回應的 sync 請求
+  answered: new Map(),       // sync 請求 -> 已回應的成員
   seen: new Map(),           // 原始封包去重
   unreadMark: null,          // {conv, n}：開啟對話時要畫「以下為未讀訊息」的位置
+  typing: new Map(),         // convId -> Map(code -> {name, t})
+  reply: null,               // 正在回覆的訊息 {id, n, t}
+  hiddenAt: 0,
 };
 let chain = Promise.resolve();
 const serial = fn => (chain = chain.then(fn).catch(e => console.error(e)));
@@ -143,25 +150,70 @@ async function initIdentity() {
 }
 
 /* ---------- 網路（同時連多台中繼，互相備援） ---------- */
+// 手機切到背景、換 Wi-Fi / 行動網路時，WebSocket 常常「看起來連著其實已經斷了」或卡在重連，
+// 所以每台中繼都有一個只有自己訂閱的探測頻道：發一個封包，幾秒內沒繞回來就整條連線換新。
 const net = {
   clients: [],
+  downSince: 0,
   start() {
-    for (const url of S.settings.brokers) {
-      let c;
-      try {
-        c = mqtt.connect(url, { clientId: 'cl_' + rid(8), keepalive: 30, reconnectPeriod: 5000, connectTimeout: 10000, clean: true });
-      } catch (e) { console.warn(url, e); continue; }
-      c._url = url;
-      c.on('connect', () => { c.subscribe(this.topics(), { qos: 0 }); updateStatus(); onConnected(); });
-      c.on('close', updateStatus);
-      c.on('offline', updateStatus);
-      c.on('error', e => console.warn(url, e?.message));
-      c.on('message', (topic, buf) => onRaw(topic, buf.toString()));
-      this.clients.push(c);
+    for (const url of S.settings.brokers) this.connect(url);
+    updateStatus();
+  },
+  connect(url) {
+    let c;
+    const id = 'cl_' + rid(8);
+    try {
+      c = mqtt.connect(url, { clientId: id, keepalive: 25, reconnectPeriod: 3000, connectTimeout: 8000, clean: true, resubscribe: false });
+    } catch (e) { console.warn(url, e); return; }
+    c._url = url;
+    c._probe = `${NS}/p/${id}`;
+    c._wait = 0;
+    c._born = now();
+    c.on('connect', () => {
+      c._ok = now();
+      c.subscribe([c._probe, ...this.topics()], { qos: 0 });
+      updateStatus();
+      onConnected();
+    });
+    c.on('close', updateStatus);
+    c.on('offline', updateStatus);
+    c.on('error', e => console.warn(url, e?.message));
+    c.on('message', (topic, buf) => {
+      c._ok = now();
+      if (topic === c._probe) return;
+      onRaw(topic, buf.toString());
+    });
+    this.clients.push(c);
+    return c;
+  },
+  replace(c) {
+    const i = this.clients.indexOf(c);
+    if (i < 0) return;
+    this.clients.splice(i, 1);
+    c.removeAllListeners();
+    c.on('error', () => {});
+    try { c.end(true); } catch {}
+    this.connect(c._url);
+    updateStatus();
+  },
+  // 每 5 秒檢查：卡在重連太久就整條換新；連著的定期送探測封包，確認真的活著
+  // force = 剛從背景回來 / 網路恢復：馬上探測、沒連上的立刻重連
+  tick(force = false) {
+    for (const c of [...this.clients]) {
+      if (!c.connected) {
+        c._wait = 0;
+        if (!c._downAt) c._downAt = now();
+        if ((force && now() - c._born > 4e3) || now() - c._downAt > 15e3) { c._downAt = 0; this.replace(c); }
+        continue;
+      }
+      c._downAt = 0;
+      if (c._wait && c._ok >= c._wait) c._wait = 0;  // 探測後有收到任何封包 = 活著
+      if (c._wait && !force) { if (now() - c._wait > 6e3) this.replace(c); continue; }  // 探測封包沒繞回來
+      if (force || now() - (c._ok || 0) > PROBE_MS) { c._wait = now(); c.publish(c._probe, '1', { qos: 0 }); }
     }
     updateStatus();
   },
-  stop() { for (const c of this.clients) c.end(true); this.clients = []; },
+  stop() { for (const c of this.clients) { c.removeAllListeners(); c.on('error', () => {}); c.end(true); } this.clients = []; },
   topics() { return [inboxTopic(S.me.code), ...[...S.convs.values()].filter(c => c.type === 'room').map(c => c.topic)]; },
   sub(t) { for (const c of this.clients) if (c.connected) c.subscribe(t, { qos: 0 }); },
   unsub(t) { for (const c of this.clients) if (c.connected) c.unsubscribe(t); },
@@ -282,6 +334,21 @@ async function pushData(key, head, body) {
   const d = { ...head, ...(await enc(key, body)) };
   return JSON.stringify(d).length > 3000 ? head : d;
 }
+// App 開著時收到的推播（service worker 轉過來）：跟即時連線收到的一樣處理，重複的會自動略過
+function onPushData(d) {
+  if (!d || typeof d !== 'object' || !S.settings) return;
+  serial(async () => {
+    if (d.t === 'r' && typeof d.topic === 'string') {
+      const conv = [...S.convs.values()].find(c => c.type === 'room' && c.topic === d.topic);
+      if (!conv) return;
+      const m = d.iv && await dec(await roomKey(conv), d);
+      if (m) await onRoom(conv, m);
+      else if (net.count()) await requestSync(conv, Math.max(-1, (conv.maxTs || 0) - 60e3));  // 訊息太長沒放進推播
+    } else if (d.t === 'e' && d.iv && typeof d.from === 'string') {
+      await onInbox({ v: 1, k: 'e', from: d.from, iv: d.iv, ct: d.ct });
+    }
+  });
+}
 // 推播在背景改過 IndexedDB 後，重新讀進記憶體（保留原物件，避免畫面上的參照失效）
 async function reloadState() {
   for (const c of await db.all('convs')) {
@@ -307,15 +374,112 @@ async function addMsg(conv, m, opts = {}) {
   const mine = m.from === S.me.code;
   if (!conv.lastTs || m.ts >= conv.lastTs) {
     conv.lastTs = m.ts;
-    conv.last = m.kind === 'inv' ? `［聊天室邀請］${m.title}` : (m.sys ? `${m.name || ''} ${m.text}` : (conv.type === 'room' && !mine ? `${m.name}：` : '') + m.text);
+    conv.last = previewOf(conv, m);
   }
-  const viewing = S.active === conv.id && !document.hidden && document.hasFocus();
-  if (!mine && !m.sys && !viewing && !opts.quiet) conv.unread = (conv.unread || 0) + 1;
+  if (m.from && m.ts > (conv.maxTs || 0)) conv.maxTs = m.ts;  // 已讀水位用（只看訊息本身的時間，不受各裝置時鐘誤差影響）
+  const viewing = isViewing(conv);
+  if (!mine && !m.sys && !m.del && !viewing && !opts.quiet) conv.unread = (conv.unread || 0) + 1;
+  if (!mine && !m.sys) clearTyping(conv, m.from);
   await saveConv(conv);
   if (S.active === conv.id) { if (!opts.batch) appendMsg(m); }
-  if (!mine && !m.sys && !opts.quiet && !opts.batch && !viewing) notify(conv, m);
+  if (!mine && !m.sys && !m.del && !opts.quiet && !opts.batch && !viewing) notify(conv, m);
   if (!opts.batch) renderList();
+  if (viewing && !mine) markRead(conv);
   return true;
+}
+const isViewing = conv => S.active === conv.id && !document.hidden && document.hasFocus();
+const msgText = m => m.del ? '收回了訊息' : m.stk ? '［貼圖］' : m.text;
+function previewOf(conv, m) {
+  if (m.kind === 'inv') return `［聊天室邀請］${m.title}`;
+  if (m.sys) return `${m.name || ''} ${m.text}`;
+  const mine = m.from === S.me.code;
+  if (m.del) return `${mine ? '你' : m.name || ''} 收回了訊息`;
+  return (conv.type === 'room' && !mine ? `${m.name}：` : '') + msgText(m);
+}
+// 收回：保留一筆「已收回」的紀錄（別人補歷史時也會跟著收回）
+async function applyRecall(conv, mid, from, ts) {
+  let m = await db.get('msgs', mid);
+  if (m && (m.from !== from || m.conv !== conv.id)) return;
+  if (m?.del) return;
+  if (!m) { m = { id: mid, conv: conv.id, from, name: '', ts: +ts || now() }; S.msgIds.add(mid); }
+  Object.assign(m, { del: true, text: '' });
+  delete m.stk; delete m.re;
+  await db.put('msgs', m);
+  if (conv.lastTs === m.ts) { conv.last = previewOf(conv, m); await saveConv(conv); renderList(); }
+  if (S.active === conv.id) renderMsgs();
+}
+async function recallMsg(conv, mid) {
+  const m = await db.get('msgs', mid);
+  if (!m || m.from !== S.me.code || m.del) return;
+  if (now() - m.ts > RECALL_MS) return toast('超過 24 小時，無法收回');
+  const pending = await db.get('outbox', mid);
+  if (pending) await db.del('outbox', mid);  // 還沒送出去：直接取消
+  await applyRecall(conv, mid, S.me.code, m.ts);
+  if (pending && conv.type === 'room') return;
+  const id = 'un:' + mid;
+  const body = { k: 'unsend', id, mid, ts: m.ts, from: S.me.code };
+  if (conv.type === 'room') await queue({ id, kind: 'room', conv: conv.id, body });
+  else await queue({ id, kind: 'dm', to: conv.code, body });
+}
+
+/* ---------- 已讀 / 正在輸入 ---------- */
+const readTimers = new Map();
+function markRead(conv) {
+  if (!conv || !isViewing(conv)) return;
+  const ts = conv.maxTs || 0;
+  if (ts <= (conv.myRead || 0)) return;
+  conv.myRead = ts;
+  db.put('convs', conv);
+  clearTimeout(readTimers.get(conv.id));
+  readTimers.set(conv.id, setTimeout(() => serial(() => sendRead(conv)), 800));
+}
+async function sendRead(conv) {
+  if (!S.convs.has(conv.id) || !conv.myRead) return;
+  if (conv.type === 'room') {
+    if (net.count()) net.pub(conv.topic, { v: 1, ...(await enc(await roomKey(conv), { k: 'read', from: S.me.code, name: S.me.name, ts: conv.myRead })) });
+  } else if (conv.status === 'friend') {
+    const id = 'rd:' + conv.code;  // 對方離線也會補送（只留最新一筆）
+    await queue({ id, kind: 'dm', to: conv.code, body: { k: 'read', id, ts: conv.myRead, name: S.me.name } });
+  }
+}
+function gotRead(conv, code, name, ts) {
+  if (typeof ts !== 'number' || !code || code === S.me.code) return;
+  if (conv.type === 'room') {
+    conv.reads ||= {};
+    const cur = conv.reads[code];
+    if (cur && cur.ts >= ts && cur.n === name) return;
+    conv.reads[code] = { n: name || cur?.n || fmtCode(code), ts: Math.max(ts, cur?.ts || 0) };
+  } else {
+    if ((conv.peerRead || 0) >= ts) return;
+    conv.peerRead = ts;
+  }
+  db.put('convs', conv);
+  if (S.active === conv.id) refreshMarks();
+}
+const readersOf = (conv, m) => Object.entries(conv.reads || {}).filter(([code, r]) => code !== m.from && r.ts >= m.ts).map(([code, r]) => ({ code, name: r.n }));
+let typingSent = 0;
+function sendTyping(conv) {
+  if (now() - typingSent < 3000 || !net.count()) return;
+  typingSent = now();
+  serial(async () => {
+    if (conv.type === 'room') net.pub(conv.topic, { v: 1, ...(await enc(await roomKey(conv), { k: 'typing', from: S.me.code, name: S.me.name })) });
+    else if (conv.status === 'friend') await sendInner(conv.code, { k: 'typing', name: S.me.name });
+  });
+}
+function gotTyping(conv, code, name) {
+  if (!S.typing.has(conv.id)) S.typing.set(conv.id, new Map());
+  S.typing.get(conv.id).set(code, { name, t: now() });
+  if (S.active === conv.id) renderHeadSub();
+  setTimeout(() => { if (S.active === conv.id) renderHeadSub(); }, 5200);
+}
+function clearTyping(conv, code) {
+  if (S.typing.get(conv.id)?.delete(code) && S.active === conv.id) renderHeadSub();
+}
+function typingNames(conv) {
+  const m = S.typing.get(conv.id);
+  if (!m) return [];
+  for (const [k, v] of m) if (now() - v.t > 5000) m.delete(k);
+  return [...m.values()].map(v => v.name);
 }
 async function setMsgState(id, state) {
   const m = await db.get('msgs', id);
@@ -323,9 +487,26 @@ async function setMsgState(id, state) {
   m.state = state;
   await db.put('msgs', m);
   const el = document.querySelector(`[data-mid="${id}"] .st`);
-  if (el) el.textContent = stateMark(m);
+  if (el) el.outerHTML = stateMark(m);
 }
-const stateMark = m => (m.from !== S.me.code || m.sys) ? '' : m.state === 'acked' ? '✓✓' : m.state === 'sent' ? '✓' : '🕓';
+// 自己訊息旁的狀態：🕓 傳送中 → ✓ 已送出 → ✓✓ 已送達 → 已讀（聊天室顯示已讀人數，點了看是誰）
+function stateMark(m) {
+  if (m.from !== S.me.code || m.sys || m.del) return '<span class="st"></span>';
+  const c = S.convs.get(m.conv);
+  if (c?.type === 'room') {
+    const n = readersOf(c, m).length;
+    if (n) return `<span class="st read" data-readers="${esc(m.id)}">已讀 ${n}</span>`;
+  } else if (c && (c.peerRead || 0) >= m.ts) return '<span class="st read">已讀</span>';
+  return `<span class="st">${m.state === 'acked' ? '✓✓' : m.state === 'sent' ? '✓' : '🕓'}</span>`;
+}
+async function refreshMarks() {
+  const box = $('#msgs');
+  if (!box) return;
+  for (const el of box.querySelectorAll('[data-mine] .st')) {
+    const m = await db.get('msgs', el.closest('[data-mid]').dataset.mid);
+    if (m && el.isConnected) el.outerHTML = stateMark(m);
+  }
+}
 async function saveConv(conv) { S.convs.set(conv.id, conv); await db.put('convs', conv); }
 async function sysMsg(conv, text, ts = now()) {
   await addMsg(conv, { id: 's' + rid(8), from: '', name: '', ts, text, sys: true }, { quiet: true });
@@ -351,16 +532,16 @@ async function joinRoom(roomId, pass, title) {
 }
 async function roomHello(conv) {
   if (!net.count()) return;
-  const key = await roomKey(conv);
-  const rq = rid(6);
-  const since = Math.max(-1, (conv.aliveTs || 0) - 5 * 60e3);
-  net.pub(conv.topic, { v: 1, ...(await enc(key, { k: 'sync', rq, from: S.me.code, name: S.me.name, since })) });
-  net.pub(conv.topic, { v: 1, ...(await enc(key, { k: 'ping', hello: true, from: S.me.code, name: S.me.name })) });
+  const since = Math.max(-1, Math.min(conv.aliveTs || 0, conv.maxTs || 0) - 5 * 60e3);
+  syncAsked.delete(conv.id);
+  await requestSync(conv, since);
+  await pingRoom(conv, { hello: true });
 }
-async function sendRoomMsg(conv, text, sys = false) {
-  const m = { id: rid(8), from: S.me.code, name: S.me.name, ts: now(), text, sys: sys || undefined, state: 'pending' };
+// extra：{ stk: 貼圖編號, re: 回覆的訊息 {id, n, t} }；舊版 App 看不懂貼圖時會顯示 text 的「［貼圖］」
+async function sendRoomMsg(conv, text, sys = false, extra = {}) {
+  const m = { id: rid(8), from: S.me.code, name: S.me.name, ts: now(), text, sys: sys || undefined, state: 'pending', ...extra };
   await addMsg(conv, { ...m });
-  const body = { k: 'msg', id: m.id, from: m.from, name: m.name, ts: m.ts, text, sys: m.sys };
+  const body = { k: 'msg', id: m.id, from: m.from, name: m.name, ts: m.ts, text, sys: m.sys, ...extra };
   await queue({ id: m.id, kind: 'room', conv: conv.id, body });
   if (!sys) push.send(conv.topic, await pushData(await roomKey(conv), { t: 'r', topic: conv.topic }, body));
 }
@@ -391,42 +572,73 @@ function onlineList(conv) {
   for (const [k, v] of m) if (now() - v.t > ONLINE_TTL) m.delete(k);
   return [...m.entries()].map(([code, v]) => ({ code, name: v.name }));
 }
+// 收到的貼圖 / 回覆欄位只留合法的值
+function extraOf(x) {
+  const o = {};
+  if (typeof x.stk === 'string' && STICKERS.includes(x.stk)) o.stk = x.stk;
+  if (x.re && typeof x.re.id === 'string') o.re = { id: x.re.id.slice(0, 40), n: String(x.re.n || '').slice(0, 40), t: String(x.re.t || '').slice(0, 100) };
+  return o;
+}
+async function pingRoom(conv, extra = {}) {
+  net.pub(conv.topic, { v: 1, ...(await enc(await roomKey(conv), { k: 'ping', from: S.me.code, name: S.me.name, lt: conv.maxTs || 0, rd: conv.myRead || 0, ...extra })) });
+}
+// 向線上成員要求補訊息（since 之後的）
+const syncAsked = new Map();
+async function requestSync(conv, since) {
+  if (now() - (syncAsked.get(conv.id) || 0) < 15e3) return;
+  syncAsked.set(conv.id, now());
+  net.pub(conv.topic, { v: 1, ...(await enc(await roomKey(conv), { k: 'sync', rq: rid(6), from: S.me.code, name: S.me.name, since })) });
+}
 async function onRoom(conv, m) {
   if (typeof m.from !== 'string' || m.from === S.me.code) return;
   const name = String(m.name || '').slice(0, 40);
   if (m.k === 'msg') {
     touchOnline(conv, m.from, name);
     if (typeof m.text !== 'string' || typeof m.id !== 'string') return;
-    await addMsg(conv, { id: m.id, from: m.from, name, ts: +m.ts || now(), text: m.text.slice(0, MAX_LEN), sys: m.sys ? true : undefined });
+    await addMsg(conv, { id: m.id, from: m.from, name, ts: +m.ts || now(), text: m.text.slice(0, MAX_LEN), sys: m.sys ? true : undefined, ...extraOf(m) });
   } else if (m.k === 'ping') {
     touchOnline(conv, m.from, name);
-    if (m.hello) setTimeout(() => serial(async () => {
-      net.pub(conv.topic, { v: 1, ...(await enc(await roomKey(conv), { k: 'ping', from: S.me.code, name: S.me.name })) });
-    }), 300 + Math.random() * 1500);
+    if (typeof m.rd === 'number' && m.rd) gotRead(conv, m.from, name, m.rd);
+    // 對方有比我新的訊息 → 我漏收了，跟大家要
+    if (typeof m.lt === 'number' && m.lt > (conv.maxTs || 0) + 1000) await requestSync(conv, Math.max(-1, (conv.maxTs || 0) - 60e3));
+    if (m.hello) setTimeout(() => serial(() => pingRoom(conv)), 300 + Math.random() * 1500);
   } else if (m.k === 'bye') {
     S.online.get(conv.id)?.delete(m.from);
+    clearTyping(conv, m.from);
     if (S.active === conv.id) renderHeadSub();
+  } else if (m.k === 'read') {
+    touchOnline(conv, m.from, name);
+    gotRead(conv, m.from, name, m.ts);
+  } else if (m.k === 'typing') {
+    touchOnline(conv, m.from, name);
+    gotTyping(conv, m.from, name || fmtCode(m.from));
+  } else if (m.k === 'unsend' && typeof m.mid === 'string') {
+    await applyRecall(conv, m.mid, m.from, m.ts);
   } else if (m.k === 'sync') {
     touchOnline(conv, m.from, name);
     const since = typeof m.since === 'number' ? m.since : -1;
     setTimeout(() => serial(async () => {
-      if (S.answered.has(m.rq)) return;  // 別人已經回應了
-      const list = (await db.convMsgs(conv.id, since)).filter(x => !x.kind && (!x.sys || x.from)).slice(-SYNC_MAX)
-        .map(x => ({ id: x.id, from: x.from, name: x.name, ts: x.ts, text: x.text, sys: x.sys }));
+      if ((S.answered.get(m.rq)?.size || 0) >= 2) return;  // 已經有兩個人回應了（一個人可能也漏收，所以讓兩個人回）
+      const list = (await db.convMsgs(conv.id, since)).filter(x => !x.kind && !x.hidden && (!x.sys || x.from)).slice(-SYNC_MAX)
+        .map(x => ({ id: x.id, from: x.from, name: x.name, ts: x.ts, text: x.del ? '（訊息已收回）' : x.text, sys: x.sys, del: x.del, stk: x.stk, re: x.re }));
       if (!list.length) return;
       const key = await roomKey(conv);
       for (let i = 0; i < list.length; i += 25)
         net.pub(conv.topic, { v: 1, ...(await enc(key, { k: 'hist', rq: m.rq, from: S.me.code, msgs: list.slice(i, i + 25) })) });
     }), 200 + Math.random() * 1200);
   } else if (m.k === 'hist') {
-    S.answered.add(m.rq);
+    if (!S.answered.has(m.rq)) S.answered.set(m.rq, new Set());
+    S.answered.get(m.rq).add(m.from);
+    if (S.answered.size > 500) S.answered.delete(S.answered.keys().next().value);
     if (!Array.isArray(m.msgs)) return;
     let added = 0, fresh = 0;
     for (const x of m.msgs) {
       if (!x || typeof x.id !== 'string' || typeof x.text !== 'string' || typeof x.from !== 'string') continue;
-      if (await addMsg(conv, { id: x.id, from: x.from, name: String(x.name || '').slice(0, 40), ts: +x.ts || 0, text: x.text.slice(0, MAX_LEN), sys: x.sys ? true : undefined, state: 'sent' }, { batch: true, quiet: x.from === S.me.code })) {
+      if (S.msgIds.has(x.id)) { if (x.del) await applyRecall(conv, x.id, x.from, x.ts); continue; }
+      const rec = { id: x.id, from: x.from, name: String(x.name || '').slice(0, 40), ts: +x.ts || 0, text: x.del ? '' : x.text.slice(0, MAX_LEN), sys: x.sys ? true : undefined, state: 'sent', ...(x.del ? { del: true } : extraOf(x)) };
+      if (await addMsg(conv, rec, { batch: true, quiet: x.from === S.me.code })) {
         added++;
-        if (x.from !== S.me.code && !x.sys) fresh++;
+        if (x.from !== S.me.code && !x.sys && !x.del) fresh++;
       }
     }
     if (added) { if (S.active === conv.id) renderMsgs(); renderList(); }
@@ -510,21 +722,31 @@ async function onInbox(o) {
     if (!m) return;
     if (m.name && m.name !== conv.name) { conv.name = String(m.name).slice(0, 40); await saveConv(conv); renderList(); }
     if (m.k === 'ack') {
-      await db.del('outbox', m.id);
+      const it = await db.get('outbox', m.id);
+      // 已讀回條只留最新一筆：舊的回條被確認時，不要把新的刪掉
+      if (it && !(it.body?.k === 'read' && typeof m.ts === 'number' && m.ts < it.body.ts)) await db.del('outbox', m.id);
       await setMsgState(m.id, 'acked');
+    } else if (m.k === 'typing') {
+      gotTyping(conv, conv.code, conv.name);
+    } else if (m.k === 'read' && typeof m.id === 'string') {
+      await sendInner(conv.code, { k: 'ack', id: m.id, ts: m.ts, name: S.me.name });
+      gotRead(conv, conv.code, conv.name, m.ts);
+    } else if (m.k === 'unsend' && typeof m.id === 'string' && typeof m.mid === 'string') {
+      await sendInner(conv.code, { k: 'ack', id: m.id, name: S.me.name });
+      await applyRecall(conv, m.mid, conv.code, m.ts);
     } else if (m.k === 'dm' && typeof m.text === 'string') {
       await sendInner(conv.code, { k: 'ack', id: m.id, name: S.me.name });
-      await addMsg(conv, { id: m.id, from: conv.code, name: conv.name, ts: +m.ts || now(), text: m.text.slice(0, MAX_LEN) });
+      await addMsg(conv, { id: m.id, from: conv.code, name: conv.name, ts: +m.ts || now(), text: m.text.slice(0, MAX_LEN), ...extraOf(m) });
     } else if (m.k === 'inv' && typeof m.roomId === 'string' && typeof m.pass === 'string') {
       await sendInner(conv.code, { k: 'ack', id: m.id, name: S.me.name });
       await addMsg(conv, { id: m.id, kind: 'inv', from: conv.code, name: conv.name, ts: +m.ts || now(), roomId: m.roomId, pass: m.pass, title: String(m.title || m.roomId).slice(0, 60), text: '' });
     }
   }
 }
-async function sendDm(conv, text) {
-  const m = { id: rid(8), from: S.me.code, name: S.me.name, ts: now(), text, state: 'pending' };
+async function sendDm(conv, text, extra = {}) {
+  const m = { id: rid(8), from: S.me.code, name: S.me.name, ts: now(), text, state: 'pending', ...extra };
   await addMsg(conv, { ...m });
-  const body = { k: 'dm', id: m.id, ts: m.ts, text, name: S.me.name };
+  const body = { k: 'dm', id: m.id, ts: m.ts, text, name: S.me.name, ...extra };
   await queue({ id: m.id, kind: 'dm', to: conv.code, body });
   push.send(inboxTopic(conv.code), await pushData(await pairKey(conv), { t: 'e', from: S.me.code }, body));
   if (net.count()) await setMsgState(m.id, 'sent');
@@ -565,10 +787,10 @@ async function share(title, url) {
   }
   copy(url);
 }
-async function copy(text) {
+async function copy(text, msg = '已複製連結') {
   try { await navigator.clipboard.writeText(text); }
   catch { const t = document.createElement('textarea'); t.value = text; document.body.append(t); t.select(); document.execCommand('copy'); t.remove(); }
-  toast('已複製連結');
+  toast(msg);
 }
 function qrSvg(text) {
   const q = qrcode(0, 'M');
@@ -642,6 +864,7 @@ function markActiveRead() {
   const c = S.convs.get(S.active);
   if (!c || document.hidden) return;
   clearNotifs(c.id);
+  markRead(c);
   if (!c.unread) return;
   S.unreadMark = { conv: c.id, n: c.unread };
   c.unread = 0;
@@ -690,9 +913,12 @@ function modal(html, onMount, { locked = false } = {}) {
 }
 function updateStatus() {
   const n = net.count();
+  if (n) net.downSince = 0; else if (!net.downSince) net.downSince = now();
+  const long = !n && now() - net.downSince > 12e3;
   $('#netDot').classList.toggle('on', n > 0);
-  $('#netText').textContent = n ? '已連線' : '連線中…';
-  $('#netText').title = net.clients.map(c => `${c._url} ${c.connected ? '✓' : '✗'}`).join('\n');
+  $('#netDot').classList.toggle('bad', long);
+  $('#netText').textContent = n ? '已連線' : !navigator.onLine ? '沒有網路' : long ? '連線失敗・點我重試' : '連線中…';
+  $('#netStatus').title = net.clients.map(c => `${c._url.replace(/^wss:\/\/|\/mqtt$/g, '')} ${c.connected ? '✓' : '✗'}`).join('\n') + '\n（點一下重新連線）';
 }
 function renderMe() {
   $('#meAv').outerHTML = avatar(S.me.name || '?', S.me.code).replace('class="av ', 'id="meAv" class="av ');
@@ -760,6 +986,7 @@ function openConv(id) {
   document.body.classList.add('chat-open');
   renderChat();
   renderList();
+  markRead(c);
 }
 function closeConv() {
   S.active = null;
@@ -772,6 +999,9 @@ function renderHeadSub() {
   const c = S.convs.get(S.active);
   const el = $('#headSub');
   if (!c || !el) return;
+  const ty = typingNames(c);
+  el.classList.toggle('typing', ty.length > 0);
+  if (ty.length) { el.textContent = (c.type === 'room' ? ty.join('、') + ' ' : '') + '正在輸入…'; return; }
   if (c.type === 'room') {
     const on = onlineList(c);
     el.textContent = `代號 ${c.roomId}・線上 ${on.length + 1} 人${on.length ? '：你、' + on.map(x => x.name).join('、') : ''}`;
@@ -793,39 +1023,161 @@ function renderChat() {
       ${isRoom ? `<button class="btn sm" id="invBtn">邀請</button>` : ''}
       <button class="icon-btn" id="infoBtn" title="資訊">⋯</button>
     </div>
-    <div class="msgs" id="msgs"></div>
-    <div class="composer ${canChat ? '' : 'hidden'}">
-      <textarea id="input" rows="1" placeholder="輸入訊息…" maxlength="${MAX_LEN}"></textarea>
-      <button class="btn pri" id="sendBtn">傳送</button>
+    <div class="msgs-wrap"><div class="msgs" id="msgs"></div><button class="to-bottom hidden" id="toBottom" title="跳到最新">↓<span class="badge hidden" id="newCnt"></span></button></div>
+    <div class="${canChat ? '' : 'hidden'}">
+      <div class="reply-bar hidden" id="replyBar"><div class="mid"><b id="replyWho"></b><div id="replyText"></div></div><button class="icon-btn" id="replyX" title="取消回覆">×</button></div>
+      <div class="stk-panel hidden" id="stkPanel">${STICKERS.map(s => `<button class="stk-pick" data-stk="${s}"><img src="stickers/${s}.png" alt="" loading="lazy"></button>`).join('')}</div>
+      <div class="composer">
+        <button class="icon-btn stk-btn" id="stkBtn" title="貼圖"><img src="stickers/tab.png" alt="貼圖"></button>
+        <textarea id="input" rows="1" placeholder="輸入訊息…" maxlength="${MAX_LEN}"></textarea>
+        <button class="btn pri" id="sendBtn">傳送</button>
+      </div>
     </div>`;
   renderHeadSub();
   $('#backBtn').onclick = closeConv;
   $('#infoBtn').onclick = () => (isRoom ? roomInfo(c) : friendInfo(c));
   if (isRoom) $('#invBtn').onclick = () => openInvite(c);
   const ta = $('#input');
+  // 送出時：清掉回覆對象；對方收到訊息就會清掉「正在輸入」，所以下次打字要能馬上再通知
+  const takeReply = () => { const re = S.reply; setReply(null); typingSent = 0; return re ? { re } : {}; };
   const send = () => {
     const text = ta.value.trim();
     if (!text) return;
     ta.value = '';
     ta.style.height = '';
-    serial(() => (isRoom ? sendRoomMsg(c, text) : sendDm(c, text)));
+    const extra = takeReply();
+    serial(() => (isRoom ? sendRoomMsg(c, text, false, extra) : sendDm(c, text, extra)));
     ta.focus();
   };
   $('#sendBtn').onclick = send;
-  ta.addEventListener('input', () => { ta.style.height = ''; ta.style.height = Math.min(ta.scrollHeight, 140) + 'px'; });
+  ta.addEventListener('input', () => {
+    ta.style.height = ''; ta.style.height = Math.min(ta.scrollHeight, 140) + 'px';
+    if (ta.value.trim()) sendTyping(c);
+  });
   ta.addEventListener('keydown', e => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !matchMedia('(pointer:coarse)').matches) { e.preventDefault(); send(); }
+    if (e.key === 'Escape' && S.reply) setReply(null);
   });
+  ta.addEventListener('focus', () => $('#stkPanel').classList.add('hidden'));
+  $('#stkBtn').onclick = () => $('#stkPanel').classList.toggle('hidden');
+  $('#stkPanel').onclick = e => {
+    const b = e.target.closest('[data-stk]');
+    if (!b) return;
+    const extra = { stk: b.dataset.stk, ...takeReply() };
+    serial(() => (isRoom ? sendRoomMsg(c, '［貼圖］', false, extra) : sendDm(c, '［貼圖］', extra)));
+  };
+  $('#replyX').onclick = () => setReply(null);
+  const box = $('#msgs');
+  box.addEventListener('scroll', () => { if (nearBottom(box)) showNewCnt(0); }, { passive: true });
+  $('#toBottom').onclick = () => { box.scrollTop = box.scrollHeight; showNewCnt(0); };
+  bindMsgMenu(box, c);
+  S.reply = null;
   renderMsgs();
 }
-let lastDay = '';
+const nearBottom = box => box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+let newCnt = 0;
+function showNewCnt(n) {
+  newCnt = n;
+  const box = $('#msgs'), btn = $('#toBottom'), b = $('#newCnt');
+  if (!btn) return;
+  btn.classList.toggle('hidden', !n && (!box || nearBottom(box)));
+  b.classList.toggle('hidden', !n);
+  b.textContent = badgeNum(n);
+}
+function setReply(re) {
+  S.reply = re;
+  const bar = $('#replyBar');
+  if (!bar) return;
+  bar.classList.toggle('hidden', !re);
+  if (re) { $('#replyWho').textContent = '回覆 ' + re.n; $('#replyText').textContent = re.t; $('#input').focus(); }
+}
+
+/* ---------- 訊息選單（電腦按右鍵、手機長按） ---------- */
+function bindMsgMenu(box, c) {
+  let timer = 0, sx = 0, sy = 0;
+  const open = el => { const id = el?.closest('[data-mid]')?.dataset.mid; if (id) msgMenu(c, id); };
+  box.addEventListener('contextmenu', e => {
+    if (e.target.closest('a') || !e.target.closest('.bub, .stk, .card')) return;
+    e.preventDefault();
+    open(e.target);
+  });
+  box.addEventListener('touchstart', e => {
+    const t = e.target.closest('.bub, .stk');
+    if (!t) return;
+    sx = e.touches[0].clientX; sy = e.touches[0].clientY;
+    timer = setTimeout(() => { timer = 0; navigator.vibrate?.(15); open(t); }, 480);
+  }, { passive: true });
+  const cancel = () => { clearTimeout(timer); timer = 0; };
+  box.addEventListener('touchmove', e => { if (Math.hypot(e.touches[0].clientX - sx, e.touches[0].clientY - sy) > 10) cancel(); }, { passive: true });
+  box.addEventListener('touchend', cancel);
+  box.addEventListener('touchcancel', cancel);
+  box.addEventListener('click', e => {
+    const q = e.target.closest('[data-goto]');
+    if (q) return jumpTo(q.dataset.goto);
+    const r = e.target.closest('[data-readers]');
+    if (r) db.get('msgs', r.dataset.readers).then(m => m && showReaders(c, m));
+  });
+}
+function jumpTo(id) {
+  const el = document.querySelector(`#msgs [data-mid="${CSS.escape(id)}"]`);
+  if (!el) return toast('找不到原本的訊息');
+  el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  el.classList.remove('flash'); void el.offsetWidth; el.classList.add('flash');
+}
+async function msgMenu(c, id) {
+  const m = await db.get('msgs', id);
+  if (!m || m.sys) return;
+  const mine = m.from === S.me.code;
+  const canChat = c.type === 'room' || c.status === 'friend';
+  const acts = [];
+  if (!m.del && m.kind !== 'inv' && canChat) acts.push(['reply', '↩️ 回覆']);
+  if (!m.del && !m.stk && m.text) acts.push(['copy', '📋 複製']);
+  if (mine && c.type === 'room' && !m.del) acts.push(['readers', `👀 已讀名單（${readersOf(c, m).length}）`]);
+  if (mine && !m.del && now() - m.ts < RECALL_MS && canChat) acts.push(['recall', '↶ 收回（所有人都看不到）']);
+  acts.push(['delete', '🗑️ 只從我的裝置刪除']);
+  const preview = m.del ? '（已收回的訊息）' : m.kind === 'inv' ? `聊天室邀請「${m.title}」` : msgText(m);
+  modal(`<div class="menu-head">${esc(mine ? '你' : m.name)}：${esc(preview.slice(0, 60))}</div>
+    <div class="menu">${acts.map(([k, t]) => `<button class="btn ${k === 'recall' || k === 'delete' ? 'danger' : ''}" data-act="${k}">${t}</button>`).join('')}
+    <button class="btn" data-close>取消</button></div>`,
+  (el, close) => {
+    el.classList.add('sheet');
+    el.querySelectorAll('[data-act]').forEach(b => b.onclick = () => {
+      close();
+      const k = b.dataset.act;
+      if (k === 'reply') setReply({ id: m.id, n: mine ? S.me.name : m.name, t: msgText(m).slice(0, 100) });
+      else if (k === 'copy') copy(m.text, '已複製');
+      else if (k === 'readers') showReaders(c, m);
+      else if (k === 'recall') serial(() => recallMsg(c, m.id));
+      else if (k === 'delete') serial(async () => {
+        // 留一筆隱藏紀錄，補歷史時才不會又加回來
+        await db.put('msgs', { id: m.id, conv: m.conv, ts: m.ts, from: m.from, name: '', text: '', hidden: true });
+        if (S.active === c.id) renderMsgs();
+      });
+    });
+  });
+}
+function showReaders(c, m) {
+  const rs = readersOf(c, m);
+  const read = new Set(rs.map(r => r.code));
+  const others = new Map();
+  for (const [code, r] of Object.entries(c.reads || {})) if (!read.has(code) && code !== m.from) others.set(code, r.n);
+  for (const x of onlineList(c)) if (!read.has(x.code)) others.set(x.code, x.name);
+  const row = (code, name) => `<div class="pick">${avatar(name, code, 'sm')}<span>${esc(name)} <span style="color:var(--muted);font-size:12px">${fmtCode(code).slice(0, 4)}</span></span></div>`;
+  modal(`<h3>已讀 ${rs.length} 人</h3>
+    ${rs.length ? rs.map(r => row(r.code, r.name)).join('') : '<div class="empty" style="padding:4px 0">還沒有人讀過</div>'}
+    ${others.size ? `<label>尚未讀</label>${[...others].map(([code, n]) => row(code, n)).join('')}` : ''}
+    <div class="hint">只會列出使用新版 App、且曾在這個聊天室出現過的成員。</div>
+    <div class="acts"><button class="btn" data-close>關閉</button></div>`);
+}
+let lastDay = '', lastGrp = null;
 async function renderMsgs() {
   const c = S.convs.get(S.active);
   const box = $('#msgs');
   if (!c || !box) return;
-  const list = (await db.convMsgs(c.id)).slice(-500);
+  const list = (await db.convMsgs(c.id)).filter(m => !m.hidden).slice(-500);
   if (S.active !== c.id) return;
-  lastDay = '';
+  const keep = box.childElementCount && !nearBottom(box) ? box.scrollTop : null;  // 使用者往上捲在看舊訊息時，不要跳到底
+  lastDay = ''; lastGrp = null;
   let h = '';
   if (c.type === 'friend' && c.status === 'pending-out')
     h += `<div class="notice"><div class="big">⏳</div>已送出好友邀請給<br><b>ID ${fmtCode(c.code)}</b><br>對方開啟 App 並同意後即可開始聊天。</div>`;
@@ -841,49 +1193,76 @@ async function renderMsgs() {
       if (++k >= mark.n) break;
     }
   }
-  h += list.map((m, i) => (i === cut ? `<div class="unread-line" id="unreadLine">以下為未讀訊息</div>` : '') + msgHtml(m)).join('');
+  h += list.map((m, i) => (i === cut ? (lastGrp = null, `<div class="unread-line" id="unreadLine">以下為未讀訊息</div>`) : '') + msgHtml(m)).join('');
   box.innerHTML = h;
   $('#accBtn')?.addEventListener('click', () => serial(() => acceptFriend(c)));
   $('#decBtn')?.addEventListener('click', () => serial(() => declineFriend(c)));
   const line = $('#unreadLine', box);
-  if (line && !mark.shown) { mark.shown = true; box.scrollTop = line.offsetTop - box.offsetTop - 60; }
+  const jumpLine = line && !mark.shown;
+  if (jumpLine) { mark.shown = true; box.scrollTop = line.offsetTop - box.offsetTop - 60; }
+  else if (keep !== null) box.scrollTop = keep;
   else box.scrollTop = box.scrollHeight;
+  // 貼圖載入後高度會變：原本在底部的話保持在底部
+  if (keep === null && !jumpLine)
+    box.querySelectorAll('img.stk').forEach(img => img.complete || img.addEventListener('load', () => { box.scrollTop = box.scrollHeight; }, { once: true }));
+  showNewCnt(0);
 }
 function dayLabel(ts) {
   const d = new Date(ts);
   const k = d.toDateString();
   if (k === lastDay) return '';
   lastDay = k;
+  lastGrp = null;
   const w = '日一二三四五六'[d.getDay()];
   return `<div class="day">${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}（${w}）</div>`;
 }
 const linkify = s => esc(s).replace(/https?:\/\/[^\s<]+/g, u => `<a href="${u}" target="_blank" rel="noopener noreferrer">${u}</a>`);
+// 只有 emoji（幾個以內）就放大顯示
+const bigEmoji = s => s.length <= 16 && /^(\p{Extended_Pictographic}|\p{Emoji_Component}|‍|️|\s)+$/u.test(s) && !/[\d#*]/.test(s);
 function msgHtml(m) {
+  if (m.hidden) return '';
   const day = dayLabel(m.ts);
   const time = new Date(m.ts).toTimeString().slice(0, 5);
-  if (m.sys) return day + `<div class="sys">${esc(m.name || '')} ${esc(m.text)}・${time}</div>`;
+  if (m.sys) { lastGrp = null; return day + `<div class="sys">${esc(m.name || '')} ${esc(m.text)}・${time}</div>`; }
   const mine = m.from === S.me.code;
   if (m.kind === 'inv') {
-    return day + `<div class="card" data-mid="${esc(m.id)}"><div class="t">📨 聊天室邀請</div>
-      <div class="s">${mine ? '你' : esc(m.name)} 邀請${mine ? '對方' : '你'}加入「${esc(m.title)}」・${time} <span class="st">${stateMark(m)}</span></div>
+    lastGrp = null;
+    return day + `<div class="card" data-mid="${esc(m.id)}" ${mine ? 'data-mine' : ''}><div class="t">📨 聊天室邀請</div>
+      <div class="s">${mine ? '你' : esc(m.name)} 邀請${mine ? '對方' : '你'}加入「${esc(m.title)}」・${time} ${stateMark(m)}</div>
       ${mine ? '' : `<button class="btn pri sm" data-join="${esc(m.id)}">加入聊天室</button>`}</div>`;
   }
   const c = S.convs.get(m.conv);
-  const showName = c?.type === 'room' && !mine;
-  return day + `<div class="m ${mine ? 'mine' : ''}" data-mid="${esc(m.id)}">
-    ${showName ? `<div class="who">${esc(m.name)} <span style="opacity:.6">${fmtCode(m.from).slice(0, 4)}</span></div>` : ''}
-    <div class="row"><div class="bub">${linkify(m.text)}</div><div class="meta">${time} <span class="st">${stateMark(m)}</span></div></div></div>`;
+  const isRoom = c?.type === 'room';
+  // 同一個人 5 分鐘內連續發的訊息合併成一組（不重複顯示名字與頭像）
+  const cont = lastGrp && lastGrp.from === m.from && m.ts - lastGrp.ts < 5 * 60e3;
+  lastGrp = { from: m.from, ts: m.ts };
+  const showName = isRoom && !mine && !cont;
+  let body;
+  if (m.del) body = `<div class="bub del">${mine ? '你' : esc(m.name)} 已收回訊息</div>`;
+  else {
+    const quote = m.re ? `<div class="quote" data-goto="${esc(m.re.id)}"><b>${esc(m.re.n)}</b><div>${esc(m.re.t)}</div></div>` : '';
+    if (m.stk) body = `${quote ? `<div class="bub">${quote}</div>` : ''}<img class="stk" src="stickers/${esc(m.stk)}.png" alt="貼圖" draggable="false">`;
+    else body = `<div class="bub ${!quote && bigEmoji(m.text) ? 'emoji' : ''}">${quote}${linkify(m.text)}</div>`;
+  }
+  return day + `<div class="m ${mine ? 'mine' : ''} ${cont ? 'cont' : ''}" data-mid="${esc(m.id)}" ${mine ? 'data-mine' : ''}>
+    ${isRoom && !mine ? (cont ? '<div class="av-sp"></div>' : avatar(m.name, m.from, 'xs')) : ''}
+    <div class="col">${showName ? `<div class="who">${esc(m.name)} <span style="opacity:.6">${fmtCode(m.from).slice(0, 4)}</span></div>` : ''}
+    <div class="row"><div class="body">${body}</div><div class="meta">${stateMark(m)}<span>${time}</span></div></div></div></div>`;
 }
 function appendMsg(m) {
   const box = $('#msgs');
   if (!box) return;
   const last = box.querySelector('[data-mid]');
-  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+  const atBottom = nearBottom(box);
   // 時間比最後一則早（例如補歷史）就整個重畫
   db.convMsgs(m.conv, m.ts).then(after => {
+    if (S.active !== m.conv) return;
     if (after.some(x => x.id !== m.id) || !last) return renderMsgs();
     box.insertAdjacentHTML('beforeend', msgHtml(m));
-    if (atBottom || m.from === S.me.code) box.scrollTop = box.scrollHeight;
+    if (atBottom || m.from === S.me.code) {
+      box.scrollTop = box.scrollHeight;
+      box.lastElementChild?.querySelector('img.stk')?.addEventListener('load', () => { box.scrollTop = box.scrollHeight; }, { once: true });
+    } else if (!m.sys) showNewCnt(newCnt + 1);
   });
 }
 $('#main').addEventListener('click', e => {
@@ -1088,15 +1467,64 @@ async function importBackup(file) {
   location.reload();
 }
 
+/* ---------- 版本更新偵測 ----------
+ * 發新版時 APP_VER、version.json、sw.js 的 CACHE 一起改；伺服器版本較新就跳出「有新版本」，點了直接更新
+ */
+const verNum = v => String(v).split('.').map(n => parseInt(n) || 0);
+const verNewer = (a, b) => { const x = verNum(a), y = verNum(b); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
+let updLast = 0;
+async function checkUpdate(force) {
+  if (!force && now() - updLast < 5 * 60e3) return;
+  updLast = now();
+  try {
+    const r = await fetch('version.json?t=' + now(), { cache: 'no-store' });
+    const v = r.ok && (await r.json()).v;
+    if (v && verNewer(v, APP_VER)) showUpdate(v);
+  } catch {}
+}
+function showUpdate(v) {
+  if (document.querySelector('.upd-bar')) return;
+  const b = document.createElement('div');
+  b.className = 'upd-bar';
+  b.textContent = `有新版本 v${v}・點我更新`;
+  b.onclick = async () => {
+    b.textContent = '更新中…';
+    try { await (await navigator.serviceWorker?.getRegistration())?.update(); } catch {}
+    location.reload();
+  };
+  document.body.append(b);
+}
+$('#appVer').textContent = 'Cladue v' + APP_VER;
+
 /* ---------- 啟動 ---------- */
 $('#meBtn').onclick = () => openMe();
+$('#netStatus').onclick = () => { if (!S.settings) return; net.tick(true); if (!net.count()) toast('重新連線中…'); };
 $('#newRoomBtn').onclick = openNewRoom;
 $('#addFriendBtn').onclick = () => openAddFriend();
 window.addEventListener('hashchange', handleHash);
+// 從背景回來：馬上檢查連線（手機在背景時連線常被系統切掉）、補收漏掉的訊息
+function resume() {
+  if (!S.settings) return;
+  const away = S.hiddenAt ? now() - S.hiddenAt : 0;
+  S.hiddenAt = 0;
+  net.tick(true);
+  checkUpdate();
+  serial(async () => {
+    await reloadState();
+    markActiveRead();
+    if (away > 10e3 && net.count()) {
+      for (const c of S.convs.values()) if (c.type === 'room') await roomHello(c);
+      await flushOutbox();
+    }
+  });
+}
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden || !S.settings) return;
-  serial(async () => { await reloadState(); markActiveRead(); });
+  if (document.hidden) { S.hiddenAt = now(); return; }
+  resume();
 });
+window.addEventListener('online', () => S.settings && net.tick(true));
+window.addEventListener('offline', updateStatus);
+window.addEventListener('pageshow', e => { if (e.persisted) resume(); });
 window.addEventListener('focus', markActiveRead);
 navigator.serviceWorker?.addEventListener('message', e => {
   if (!S.settings) return;
@@ -1104,6 +1532,8 @@ navigator.serviceWorker?.addEventListener('message', e => {
   if (e.data?.type === 'open' && typeof e.data.conv === 'string') serial(async () => { await reloadState(); openConv(e.data.conv); });
   // 推播在背景存了新訊息
   if (e.data?.type === 'sync') serial(reloadState);
+  // App 開著時推播也會轉進來：即時連線剛好斷掉時，訊息照樣馬上出現
+  if (e.data?.type === 'push') onPushData(e.data.d);
   if (e.data?.type === 'resub') push.schedule(true);
 });
 window.addEventListener('pagehide', () => {
@@ -1119,6 +1549,8 @@ async function main() {
   await db.open();
   await initIdentity();
   S.settings = (await db.get('kv', 'settings')) || { brokers: DEFAULT_BROKERS.slice() };
+  // 還在用舊版預設伺服器的，自動加上新的備援伺服器
+  if (S.settings.brokers.join() === OLD_BROKERS.join()) { S.settings.brokers = DEFAULT_BROKERS.slice(); await db.put('kv', S.settings, 'settings'); }
   for (const c of await db.all('convs')) S.convs.set(c.id, c);
   for (const k of await db.keys('msgs')) S.msgIds.add(k);
   renderMe();
@@ -1128,11 +1560,12 @@ async function main() {
   handleHash();
 
   setInterval(() => serial(flushOutbox), RESEND_MS);
+  setInterval(() => { if (!document.hidden) net.tick(); }, 5000);
   setInterval(() => serial(async () => {
     if (!net.count()) return;
     for (const c of S.convs.values()) {
       if (c.type !== 'room') continue;
-      net.pub(c.topic, { v: 1, ...(await enc(await roomKey(c), { k: 'ping', from: S.me.code, name: S.me.name })) });
+      await pingRoom(c);
       c.aliveTs = now();
       await db.put('convs', c);
     }
@@ -1143,6 +1576,8 @@ async function main() {
     navigator.serviceWorker.register('sw.js').catch(() => {});
     push.init().catch(e => console.warn('push', e));
   }
+  setTimeout(() => checkUpdate(true), 3000);
+  setInterval(() => { if (!document.hidden) checkUpdate(true); }, 30 * 60e3);
 }
 main().catch(e => { console.error(e); toast('啟動失敗：' + e.message); });
 })();
